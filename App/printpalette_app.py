@@ -1,222 +1,408 @@
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-import subprocess
-CREATE_NO_WINDOW = 0x08000000  # Windows-specific flag to hide CMD windows
-import re
 import ipaddress
 import os
+import re
+import sys
+import tkinter as tk
+import time
+import json
+import zipfile
+from tkinter import filedialog, messagebox, ttk
+from urllib.error import HTTPError, URLError
+from urllib.request import urlopen
 
+APP_TITLE = "PrintPalette"
+DEFAULT_WLED_IP = "192.168.1.100"
+WLED_TIMEOUT = 5
+WLED_COMMAND_DELAY = 0.2  # Allow WLED time to apply each update.
+CLEAR_PRESET_ID = 1
 
-CONFIG_FILE = "config.txt"
-
-# Themes
 LIGHT_THEME = {
-    "bg": "#f0f0f0",
-    "fg": "#000000",
-    "entry_bg": "#ffffff",
-    "btn_bg": "#e0e0e0",
-    "btn_fg": "#000000"
+    "bg": "#f0f0f0", "fg": "#000000",
+    "entry_bg": "#ffffff", "btn_bg": "#e0e0e0", "btn_fg": "#000000"
 }
-
 DARK_THEME = {
-    "bg": "#1e1e1e",
-    "fg": "#ffffff",
-    "entry_bg": "#2e2e2e",
-    "btn_bg": "#444444",
-    "btn_fg": "#ffffff"
+    "bg": "#1e1e1e", "fg": "#ffffff",
+    "entry_bg": "#2e2e2e", "btn_bg": "#444444", "btn_fg": "#ffffff"
 }
 
-current_theme = LIGHT_THEME
+# Keep config.txt beside the .py file or packaged executable, not the
+# current working directory (which can vary depending on how it is launched).
+APP_DIR = os.path.dirname(
+    sys.executable if getattr(sys, "frozen", False)
+    else os.path.abspath(__file__)
+)
+CONFIG_FILE = os.path.join(APP_DIR, "config.txt")
 
-def save_config(ip, theme_name):
-    with open(CONFIG_FILE, "w") as f:
-        f.write(f"ip={ip}\n")
-        f.write(f"theme={theme_name}\n")
 
 def load_config():
-    ip = "192.168.1.100"
-    theme_name = "light"
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE, "r") as f:
-            for line in f:
-                if line.startswith("ip="):
-                    ip = line.split("=", 1)[1].strip()
-                elif line.startswith("theme="):
-                    theme_name = line.split("=", 1)[1].strip()
-    return ip, theme_name
+    ip, theme = DEFAULT_WLED_IP, "light"
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as config:
+            for line in config:
+                key, sep, value = line.strip().partition("=")
+                if sep and key.lower() == "ip":
+                    ip = value.strip() or DEFAULT_WLED_IP
+                elif sep and key.lower() == "theme":
+                    theme = value.strip().lower()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        print(f"Could not read config: {exc}")
+    return ip, theme
 
-def apply_theme():
-    theme = current_theme
-    root.configure(bg=theme["bg"])
-    top_frame.configure(bg=theme["bg"])  # Ensure top frame matches
 
-    for widget in root.winfo_children():
-        try:
-            widget.configure(bg=theme["bg"], fg=theme["fg"], highlightbackground=theme["bg"])
-            if isinstance(widget, tk.Button):
-                widget.configure(bg=theme["btn_bg"], fg=theme["btn_fg"])
-            elif isinstance(widget, tk.Entry):
-                widget.configure(bg=theme["entry_bg"], fg=theme["fg"])
-        except:
-            pass
+def save_config(ip, theme):
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as config:
+            config.write(f"ip={ip}\ntheme={theme}\n")
+    except OSError as exc:
+        messagebox.showerror("Configuration Error", f"Could not save:\n{CONFIG_FILE}\n\n{exc}")
 
-    for widget in top_frame.winfo_children():
-        try:
-            widget.configure(bg=theme["btn_bg"], fg=theme["btn_fg"])
-        except:
-            pass
 
-    color_frame.configure(bg=theme["bg"])
+def _colours_from_metadata_text(text):
+    """Return valid six-digit hex colours found in a metadata value."""
+    return [f"#{value.upper()}" for value in re.findall(
+        r"#([A-Fa-f0-9]{6})", str(text)
+    )]
 
-def update_theme_icon():
-    if current_theme == DARK_THEME:
-        theme_button.config(text="🌞")  # Light mode icon
-    else:
-        theme_button.config(text="🌙")  # Dark mode icon
 
-def toggle_theme():
-    global current_theme
-    current_theme = LIGHT_THEME if current_theme == DARK_THEME else DARK_THEME
-    apply_theme()
-    update_theme_icon()
-    save_config(ip_entry.get(), "dark" if current_theme == DARK_THEME else "light")
+def _find_colour_metadata(data):
+    """
+    Recursively find filament_colour / extruder_colour values in slicer
+    project settings. Return the first non-empty value for each key.
+    """
+    found = {"filament_colour": None, "extruder_colour": None}
 
-def send_curl_command(url):
+    def walk(item):
+        if isinstance(item, dict):
+            for key, value in item.items():
+                normalised_key = str(key).lower()
+                if normalised_key in found and found[normalised_key] is None:
+                    # Values may be arrays, strings, or JSON-encoded arrays.
+                    candidate = value
+                    if isinstance(candidate, str):
+                        try:
+                            candidate = json.loads(candidate)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                    colours = _colours_from_metadata_text(candidate)
+                    if colours:
+                        found[normalised_key] = colours
+                walk(value)
+        elif isinstance(item, list):
+            for value in item:
+                walk(value)
+
+    walk(data)
+    return found
+
+
+def _extract_colours_from_gcode_stream(stream):
+    """Extract colour comments from an already-open text G-code stream."""
+    found = {"filament_colour": None, "extruder_colour": None}
+
+    for line in stream:
+        lower = line.lower()
+        for key in found:
+            if found[key] is None and key in lower:
+                position = lower.index(key) + len(key)
+                colours = _colours_from_metadata_text(line[position:])
+                if colours:
+                    found[key] = colours
+
+    if found["filament_colour"]:
+        return found["filament_colour"], "filament_colour"
+    if found["extruder_colour"]:
+        return found["extruder_colour"], "extruder_colour"
+    return [], None
+
+
+def extract_gcode_colours(filepath):
+    """
+    Read colours from G-code or a slicer 3MF project.
+
+    For 3MF, inspect project_settings.config first (used by Bambu Studio
+    and OrcaSlicer), then fall back to any G-code stored inside the archive.
+    """
+    extension = os.path.splitext(filepath)[1].lower()
+
+    if extension == ".gcode":
+        with open(filepath, "r", encoding="utf-8-sig", errors="replace") as gcode:
+            return _extract_colours_from_gcode_stream(gcode)
+
+    if extension != ".3mf":
+        raise ValueError("Please select a .gcode or .3mf file.")
+
+    try:
+        with zipfile.ZipFile(filepath, "r") as archive:
+            # Slicer project settings normally hold the filament colour list.
+            config_names = [
+                name for name in archive.namelist()
+                if name.lower().endswith("project_settings.config")
+                or name.lower().endswith("slice_info.config")
+            ]
+
+            metadata_colours = {
+                "filament_colour": None,
+                "extruder_colour": None,
+            }
+
+            for name in config_names:
+                try:
+                    raw = archive.read(name).decode("utf-8-sig", errors="replace")
+                    settings = json.loads(raw)
+                    current = _find_colour_metadata(settings)
+                    for key in metadata_colours:
+                        if metadata_colours[key] is None and current[key]:
+                            metadata_colours[key] = current[key]
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # Some auxiliary config files are not JSON; skip them.
+                    continue
+
+            if metadata_colours["filament_colour"]:
+                return metadata_colours["filament_colour"], "filament_colour"
+            if metadata_colours["extruder_colour"]:
+                return metadata_colours["extruder_colour"], "extruder_colour"
+
+            # Some 3MF variants contain sliced G-code. Use it if settings
+            # metadata did not provide colours.
+            gcode_names = [
+                name for name in archive.namelist()
+                if name.lower().endswith(".gcode")
+            ]
+            for name in gcode_names:
+                with archive.open(name, "r") as binary_gcode:
+                    import io
+                    text_stream = io.TextIOWrapper(
+                        binary_gcode, encoding="utf-8-sig", errors="replace"
+                    )
+                    colours, source = _extract_colours_from_gcode_stream(text_stream)
+                    if colours:
+                        return colours, source
+
+    except zipfile.BadZipFile as exc:
+        raise ValueError("The selected .3mf file is not a valid 3MF archive.") from exc
+
+    return [], None
+
+
+def wled_request(wled_ip, command):
+    url = f"http://{wled_ip}/{command}"
     print(f"Sending: {url}")
     try:
-        subprocess.run(["curl", url], check=True, creationflags=CREATE_NO_WINDOW)
-    except subprocess.CalledProcessError as e:
-        print(f"Failed request: {e}")
-        messagebox.showerror("Error", f"Failed to send command to WLED.\n{url}")
+        with urlopen(url, timeout=WLED_TIMEOUT) as response:
+            response.read()
+            if response.status >= 400:
+                raise RuntimeError(f"WLED returned HTTP {response.status}.")
+    except HTTPError as exc:
+        raise RuntimeError(f"WLED returned HTTP error {exc.code}.") from exc
+    except URLError as exc:
+        raise RuntimeError(f"Could not contact WLED at {wled_ip}: {exc.reason}") from exc
+    except TimeoutError as exc:
+        raise RuntimeError(f"WLED at {wled_ip} did not respond within {WLED_TIMEOUT}s.") from exc
 
-def send_color_to_wled(hex_color, wled_ip, ss_value):
-    color = hex_color.lstrip('#')
-    url = f"http://{wled_ip}/win&T=1&A=64&FX=0&SX=0&SS={ss_value}&CL=H{color}"
-    send_curl_command(url)
 
 def clear_wled_slots(wled_ip):
-    curl_command = f'curl "http://{wled_ip}/win&PL=1"'
-    subprocess.run(curl_command, creationflags=CREATE_NO_WINDOW)
-
-def display_color_blocks(color_list):
-    for widget in color_frame.winfo_children():
-        widget.destroy()
-    for hex_color in color_list:
-        tk.Label(color_frame, bg=hex_color, width=4, height=2, relief='ridge', bd=1).pack(side=tk.LEFT, padx=3)
-
-def manual_clear_leds():
-    wled_ip = ip_entry.get().strip()
-    
-
-    try:
-        ipaddress.ip_address(wled_ip)
-    except ValueError:
-        messagebox.showerror("Invalid IP", "Please enter a valid IP address.")
-        return
-
-    # Clear LEDs using WLED preset before sending new colors
-    clear_wled_slots(wled_ip)
-
-    
-    # Clear the GUI color boxes
-    for widget in color_frame.winfo_children():
-        widget.destroy()
-
-    messagebox.showinfo("Done", f"Cleared LED slots.")
+    wled_request(wled_ip, f"win&PL={CLEAR_PRESET_ID}")
 
 
-def open_gcode_file():
-    wled_ip = ip_entry.get().strip()
+def send_color_to_wled(hex_color, wled_ip, segment_index):
+    colour = hex_color.lstrip("#").upper()
+    if not re.fullmatch(r"[0-9A-F]{6}", colour):
+        raise ValueError(f"Invalid colour: {hex_color}")
+    wled_request(
+        wled_ip,
+        f"win&T=1&A=64&FX=0&SX=0&SS={segment_index}&CL=H{colour}",
+    )
 
-    try:
-        ipaddress.ip_address(wled_ip)
-    except ValueError:
-        messagebox.showerror("Invalid IP", "Please enter a valid IP address.")
-        return
 
+class PrintPaletteApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(APP_TITLE)
+        self.root.geometry("600x370")
+        self.root.minsize(500, 330)
 
-    theme_name = "dark" if current_theme == DARK_THEME else "light"
-    save_config(wled_ip, theme_name)
+        saved_ip, saved_theme = load_config()
+        self.theme = DARK_THEME if saved_theme == "dark" else LIGHT_THEME
+        self.build_ui(saved_ip)
+        self.apply_theme()
+        self.update_theme_icon()
 
-    filepath = filedialog.askopenfilename(filetypes=[("GCode Files", "*.gcode")])
-    if not filepath:
-        return
+    def build_ui(self, saved_ip):
+        self.top_frame = tk.Frame(self.root)
+        self.top_frame.pack(fill="x", pady=(5, 0), padx=5)
 
-    print(f"Opening file: {filepath}")
-    colors_to_send = []
+        self.theme_button = tk.Button(
+            self.top_frame, text="", command=self.toggle_theme, bd=0,
+            font=("Arial", 14)
+        )
+        self.theme_button.pack(side="right", padx=5)
 
-    try:
-        with open(filepath, 'r') as file:
-            for line in file:
-                if "extruder_colour" in line.lower():
-                    matches = re.findall(r"#([A-Fa-f0-9]{6})", line)
-                    for match in matches:
-                        colors_to_send.append(f"#{match}")
+        tk.Label(self.root, text="WLED IP Address:").pack(pady=(10, 0))
+        self.ip_entry = tk.Entry(self.root, width=30)
+        self.ip_entry.insert(0, saved_ip)
+        self.ip_entry.pack(pady=5)
 
-        if not colors_to_send:
-            messagebox.showwarning("Not Found", "No 'extruder_colour' colors found.")
+        self.clear_button = tk.Button(
+            self.root, text="Clear LED Slots", command=self.manual_clear_leds
+        )
+        self.clear_button.pack(pady=12)
+
+        self.select_button = tk.Button(
+            self.root, text="Select GCode File", command=self.open_gcode_file
+        )
+        self.select_button.pack(pady=12)
+
+        tk.Label(self.root, text="Colours Sent:").pack(pady=(8, 0))
+        self.color_frame = tk.Frame(self.root)
+        self.color_frame.pack(pady=8)
+
+        self.progress = ttk.Progressbar(
+            self.root, length=300, mode="determinate", maximum=100
+        )
+        self.progress.pack(pady=5)
+        self.status_label = tk.Label(self.root, text="Ready")
+        self.status_label.pack(pady=3)
+
+    def apply_theme(self):
+        theme = self.theme
+        self.root.configure(bg=theme["bg"])
+        self._apply_to_children(self.root, theme)
+
+    def _apply_to_children(self, parent, theme):
+        for widget in parent.winfo_children():
+            try:
+                if isinstance(widget, tk.Frame):
+                    widget.configure(bg=theme["bg"])
+                elif isinstance(widget, tk.Label):
+                    widget.configure(bg=theme["bg"], fg=theme["fg"])
+                elif isinstance(widget, tk.Entry):
+                    widget.configure(
+                        bg=theme["entry_bg"], fg=theme["fg"],
+                        insertbackground=theme["fg"]
+                    )
+                elif isinstance(widget, tk.Button):
+                    widget.configure(bg=theme["btn_bg"], fg=theme["btn_fg"])
+            except tk.TclError:
+                pass
+            self._apply_to_children(widget, theme)
+
+    def update_theme_icon(self):
+        self.theme_button.config(text="🌞" if self.theme == DARK_THEME else "🌙")
+
+    def save_settings(self):
+        save_config(
+            self.ip_entry.get().strip(),
+            "dark" if self.theme == DARK_THEME else "light",
+        )
+
+    def toggle_theme(self):
+        self.theme = LIGHT_THEME if self.theme == DARK_THEME else DARK_THEME
+        self.apply_theme()
+        self.update_theme_icon()
+        self.save_settings()
+
+    def get_wled_ip(self):
+        value = self.ip_entry.get().strip()
+        try:
+            ipaddress.ip_address(value)
+            return value
+        except ValueError:
+            messagebox.showerror(
+                "Invalid IP Address", "Please enter a valid WLED IP address.",
+                parent=self.root
+            )
+            return None
+
+    def display_colours(self, colours):
+        for widget in self.color_frame.winfo_children():
+            widget.destroy()
+        for colour in colours:
+            tk.Label(
+                self.color_frame, bg=colour, width=4, height=2,
+                relief="ridge", bd=1
+            ).pack(side=tk.LEFT, padx=3)
+
+    def manual_clear_leds(self):
+        wled_ip = self.get_wled_ip()
+        if not wled_ip:
+            return
+        self.status_label.config(text="Clearing LED slots...")
+        self.root.update_idletasks()
+        try:
+            clear_wled_slots(wled_ip)
+            self.display_colours([])
+            self.status_label.config(text="LED slots cleared")
+            messagebox.showinfo("Done", "Cleared LED slots.", parent=self.root)
+            self.save_settings()
+        except Exception as exc:
+            self.status_label.config(text="WLED request failed")
+            messagebox.showerror("WLED Error", str(exc), parent=self.root)
+
+    def open_gcode_file(self):
+        wled_ip = self.get_wled_ip()
+        if not wled_ip:
             return
 
-        # Clear LEDs using WLED preset before sending new colors
-        clear_wled_slots(wled_ip)
+        filepath = filedialog.askopenfilename(
+            parent=self.root, title="Select G-code file",
+            filetypes=[("G-code and 3MF Files", ("*.gcode", "*.3mf")), ("G-code Files", "*.gcode"), ("3MF Project Files", "*.3mf"), ("All Files", "*.*")]
+        )
+        if not filepath:
+            return
 
-        progress["value"] = 0
-        status_label.config(text="Sending...")
-        root.update_idletasks()
+        self.save_settings()
+        self.status_label.config(text="Reading G-code...")
+        self.progress["value"] = 0
+        self.root.update_idletasks()
 
-        for index, hex_color in enumerate(colors_to_send):
-            send_color_to_wled(hex_color, wled_ip, index)
-            progress["value"] = ((index + 1) / len(colors_to_send)) * 100
-            root.update_idletasks()
+        try:
+            colours, source = extract_gcode_colours(filepath)
+            if not colours:
+                self.status_label.config(text="No colours found")
+                messagebox.showwarning(
+                    "No Colours Found",
+                    "No colours were found in the selected file. For 3MF files, "
+                    "the project must contain slicer colour settings or embedded G-code.",
+                    parent=self.root
+                )
+                return
 
-            progress["value"] = 0
-            status_label.config(text="Done!")
+            self.status_label.config(text="Clearing LED slots...")
+            self.root.update_idletasks()
+            clear_wled_slots(wled_ip)
+            time.sleep(WLED_COMMAND_DELAY)
+
+            total = len(colours)
+            for index, colour in enumerate(colours):
+                self.status_label.config(text=f"Sending colour {index + 1} of {total}...")
+                self.root.update_idletasks()
+                send_color_to_wled(colour, wled_ip, index)
+                # Space out legacy /win requests so WLED can apply each segment update.
+                if index < total - 1:
+                    time.sleep(WLED_COMMAND_DELAY)
+                self.progress["value"] = (index + 1) * 100 / total
+                self.root.update_idletasks()
+
+            self.display_colours(colours)
+            self.status_label.config(text=f"Done — sent {total} colours")
+            messagebox.showinfo(
+                "Done", f"Sent {total} colours to WLED.\nSource: {source}",
+                parent=self.root
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.status_label.config(text="Error")
+            messagebox.showerror("PrintPalette Error", str(exc), parent=self.root)
+        finally:
+            self.progress["value"] = 0
 
 
-        display_color_blocks(colors_to_send)
-        messagebox.showinfo("Done", f"Sent {len(colors_to_send)} colors.")
+def main():
+    root = tk.Tk()
+    PrintPaletteApp(root)
+    root.mainloop()
 
-    except Exception as e:
-        print(f"Exception: {e}")
-        messagebox.showerror("Error", str(e))
 
-# GUI Setup
-root = tk.Tk()
-root.title("Print Palette")
-root.geometry("600x350")
-
-# Load config
-saved_ip, saved_theme = load_config()
-current_theme = DARK_THEME if saved_theme == "dark" else LIGHT_THEME
-
-# Top frame for header and theme button
-top_frame = tk.Frame(root)
-top_frame.pack(fill="x", pady=(5, 0), padx=5)
-
-theme_button = tk.Button(top_frame, text="", command=toggle_theme, bd=0, font=("Arial", 14))
-theme_button.pack(side="right", padx=5)
-update_theme_icon()
-
-# Main content
-tk.Label(root, text="WLED IP Address:").pack(pady=(10, 0))
-ip_entry = tk.Entry(root, width=30)
-ip_entry.insert(0, saved_ip)
-ip_entry.pack(pady=5)
-
-tk.Button(root, text="Clear LED Slots", command=manual_clear_leds).pack(pady=15)
-
-tk.Button(root, text="Select GCode File", command=open_gcode_file).pack(pady=15)
-
-tk.Label(root, text="Colors Sent:").pack(pady=(10, 0))
-color_frame = tk.Frame(root)
-color_frame.pack(pady=10)
-
-progress = ttk.Progressbar(root, length=300, mode='determinate')
-progress.pack(pady=5)
-
-status_label = tk.Label(root, text="")
-status_label.pack()
-
-apply_theme()
-root.mainloop()
-
+if __name__ == "__main__":
+    main()
