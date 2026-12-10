@@ -64,11 +64,11 @@ This is the same address you use to access the WLED web interface.
 
 The application remembers your IP address and theme selection in `config.txt`, so you shouldn't need to enter them every time.
 
-## 5. Select a G-code or .3mf file
+## 5. Select a .gcode or .3mf file
 
-Click **Select GCode  or .3mf  File**.
+Click **Select .gcode  or .3mf  File**.
 
-A file browser will open, allowing you to select a previously sliced `.gcode` file.
+A file browser will open, allowing you to select a previously sliced `.gcode  or .3mf` file.
 
 Once you select the file, PrintPalette will:
 
