@@ -1,149 +1,191 @@
-This contains info on creating the watcher script for PrintPalette. (Work In Progess)
+# Multi-printer G-code Watcher Setup
 
-# Watcher Script Set up
+The PrintPalette watcher is an optional tool for automatically updating multiple WLED devices.
 
-## Multi-Printer G-code Watcher with Auto-Running .exe
+It monitors selected folders for new G-code files. When a new file is detected, the watcher runs the PrintPalette script and sends the filament colours to the WLED device assigned to that folder.
 
-This will let you:
+This is particularly useful if you have multiple printers, each with its own WLED LED indicator.
 
-- Watch multiple folders where OrcaSlicer saves .gcode.
-- Run one LED script but with different WLED IP addresses depending on the folder.
-- Package the watcher as a .exe that starts automatically with Windows.
+For example:
 
-### 1. Install Requirements
+| Printer | Watched folder | WLED IP |
+|---|---|---|
+| Printer 1 | `D:\Printer1Gcode` | `192.168.1.100` |
+| Printer 2 | `D:\Printer2Gcode` | `192.168.1.101` |
+| Printer 3 | `D:\Printer3Gcode` | `192.168.1.102` |
 
-1 Install Python 3 (already done in your case).
+The watcher is designed for Windows.
 
-2 Open PowerShell and install the watchdog library:
+## 1. Requirements
 
-```
+You will need:
+
+- Python installed on your Windows computer.
+- The PrintPalette slicer script.
+- The watcher script from the repository.
+- A WLED device configured for each printer.
+- A folder where each printer's G-code files are saved.
+
+Complete the [WLED Setup Guide](WLED_Setup.md) for each WLED device before continuing.
+
+## 2. Install the Python packages
+
+Open PowerShell or Command Prompt.
+
+Install the `watchdog` package:
+
+```powershell
 pip install watchdog
 ```
 
-3 Install pyinstaller for building .exe files:
+This package allows the watcher to monitor folders for new files.
 
-```
+If you want to package the watcher as a standalone Windows executable, also install PyInstaller:
+
+```powershell
 pip install pyinstaller
 ```
 
-### 2. Create the Watcher Script
+## 3. Download the watcher script
 
-1 Open Notepad (or VS Code).
+Download `watcher_multi.py` from the repository's [Watcher Script folder](https://github.com/Rushmere3D/PrintPalette/tree/main/Watcher%20Script).
 
-2 Paste this script and save it as watcher.py or use the pre-uploaded file:
+Save it somewhere convenient.
 
-```
-import time
-import subprocess
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler
-import os
+For example:
 
-# Map folders to printer WLED IPs (edit these!)
+`C:\PrintPalette\watcher_multi.py`
+
+## 4. Configure the watched folders and WLED IP addresses
+
+Open `watcher_multi.py` in a text editor.
+
+Locate the `WATCH_CONFIG` section:
+
+```python
 WATCH_CONFIG = {
-    r"C:\VoronGcode": "192.168.1.50",
-    r"C:\BambuGcode": "192.168.1.60",
-    r"C:\PrusaGcode": "192.168.1.70",
+    r"D:\VoronGcode": "192.168.1.221",
+    r"D:\ToolchangerGcode": "192.168.1.204",
+    r"D:\TestGcode": "192.168.1.215",
 }
-
-# Path to your shared LED script
-LED_SCRIPT = r"C:\Python312\Scripts\printpalette_slicer.py"
-
-class MultiFolderHandler(FileSystemEventHandler):
-    def on_created(self, event):
-        if event.is_directory:
-            return
-        if event.src_path.endswith(".gcode"):
-            for folder, ip in WATCH_CONFIG.items():
-                if event.src_path.startswith(folder):
-                    print(f"New G-code detected in {folder}: {event.src_path}")
-                    env = os.environ.copy()
-                    env["SLIC3R_PP_OUTPUT_NAME"] = event.src_path
-                    env["WLED_IP_ADDRESS"] = ip
-                    subprocess.Popen(["python", LED_SCRIPT], env=env)
-                    break
-
-if __name__ == "__main__":
-    observers = []
-    for folder in WATCH_CONFIG.keys():
-        event_handler = MultiFolderHandler()
-        observer = Observer()
-        observer.schedule(event_handler, folder, recursive=False)
-        observer.start()
-        observers.append(observer)
-        print(f"Watching folder: {folder}")
-
-    try:
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        for observer in observers:
-            observer.stop()
-        for observer in observers:
-            observer.join()
 ```
 
-3 Edit the WATCH_CONFIG/LED_SCRIPT sections:
+Each entry contains two pieces of information:
 
-- Replace the folder paths with the actual paths where you export G-code for each printer and the LED script.
-- Replace the IPs with the correct WLED IPs for each printer.
+- The folder to monitor.
+- The IP address of the WLED device associated with that printer.
 
-4 Save the file.
+Replace the example paths and IP addresses with your own.
 
-### 3. Update Your LED Script
+For example:
 
-In printpalette_slicer.py, change the WLED IP definition at the top:
-
-```
-import os
-wled_ip_address = os.environ.get("WLED_IP_ADDRESS", "192.168.1.215")
-```
-
-This way, the watcher decides which IP to use.
-
-### 4. Test the Watcher in Python
-
-In PowerShell, run:
-
-```
-python watcher.py
+```python
+WATCH_CONFIG = {
+    r"C:\GCode\Printer1": "192.168.1.100",
+    r"C:\GCode\Printer2": "192.168.1.101",
+}
 ```
 
-- You should see:
-Watching folder: C:\Users\James\Documents\VoronGcode etc.
+Make sure each folder already exists and that your slicer saves G-code into the matching folder.
 
-- Export a G-code into one of those folders → it should detect it and run the LED script with the correct IP.
+## 5. Configure the PrintPalette script path
 
-If it works, move to the next step.
+Next, locate the `LED_SCRIPT` setting:
 
-### 5. Build the .exe
-
-1 In PowerShell, navigate to the folder where watcher.py is saved:
-
-```
-cd C:\path\to\watcher\folder
+```python
+LED_SCRIPT = r"C:\PrintPalette\printpalette_slicer.py"
 ```
 
-2 Run PyInstaller:
+Change this to the full path of your PrintPalette slicer script.
 
+The script must support the `SLIC3R_PP_OUTPUT_NAME` and `WLED_IP_ADDRESS` environment variables so that the watcher can pass the G-code filename and the correct WLED address.
+
+Save your changes.
+
+## 6. Test the watcher
+
+Open PowerShell or Command Prompt.
+
+Run the watcher:
+
+```powershell
+python "C:\PrintPalette\watcher_multi.py"
 ```
-pyinstaller --onefile --noconsole watcher.py
+
+You should see a message for each folder being monitored.
+
+For example:
+
+```text
+Watching folder: C:\GCode\Printer1
+Watching folder: C:\GCode\Printer2
 ```
 
-3 After it finishes, you’ll find watcher.exe in the new dist folder.
+Now save a new G-code file into one of the watched folders.
 
-### 6. Auto-Start the Watcher
+The watcher should detect the new file, identify which printer folder it belongs to and run PrintPalette using that printer's WLED IP address.
 
-1 Press Win + R, type:
+Keep the terminal window open while testing.
 
+To stop the watcher, press `Ctrl+C`.
+
+## 7. Create a standalone Windows executable (optional)
+
+If you don't want to run the watcher through Python every time, you can package it as a Windows executable using PyInstaller.
+
+Open PowerShell or Command Prompt and navigate to the folder containing `watcher_multi.py`.
+
+For example:
+
+```powershell
+cd C:\PrintPalette
 ```
-shell:startup
+
+Run:
+
+```powershell
+pyinstaller --onefile --console watcher_multi.py
 ```
 
-→ Opens your Startup folder.
+When the process finishes, the executable will be created in the `dist` folder.
 
-2 Copy watcher.exe from dist into this folder.
+You should find:
 
-3 Restart your computer → the watcher will now always run in the background at login.
+`dist\watcher_multi.exe`
 
-### Done! You now have a background .exe that watches multiple folders, launches one LED script, and passes the correct WLED IP based on which printer’s G-code you saved.
+I recommend keeping the console enabled while testing so you can see which folders are being monitored and whether new files are detected.
+
+Once you're happy with the setup, you can build a background version without a console using:
+
+```powershell
+pyinstaller --onefile --noconsole watcher_multi.py
+```
+
+## 8. Start the watcher automatically with Windows (optional)
+
+You can configure Windows to start the watcher whenever you sign in.
+
+1. Press `Win + R`.
+2. Enter:
+
+   ```text
+   shell:startup
+   ```
+
+3. Press Enter.
+4. Copy your `watcher_multi.exe` into the Startup folder.
+
+The watcher will now start automatically when you sign in to Windows.
+
+## Important notes
+
+- The watcher monitors the configured folders, not the slicer itself.
+- Your slicer must save G-code into one of the monitored folders.
+- Each watched folder should have its own WLED IP address.
+- The watcher currently monitors the folders without searching subfolders.
+- The watcher reacts to newly created `.gcode` files. Moving or copying a file into a watched folder may also trigger it.
+- Keep the watcher running while you want automatic updates.
+
+## Done!
+
+You now have one computer monitoring multiple printer G-code folders and automatically updating the correct PrintPalette WLED device when new files appear.
